@@ -84,8 +84,9 @@ def auth_admin(x_admin_token: Optional[str] = Header(default=None)) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.initialize()
-    log.info("Sync API готов (без встроенного Telegram)")
+    log.info("Sync API готов (PostgreSQL, без встроенного Telegram)")
     yield
+    db.close()
 
 
 app = FastAPI(title="Огневая кафедра Sync API", version="1.1.0", lifespan=lifespan)
@@ -260,18 +261,9 @@ def device_status(access_key: str, device_id: str) -> dict:
             "message": "Ожидает решения администратора",
         }
 
-    with db.connect() as conn:
-        row = conn.execute(
-            """
-            SELECT * FROM device_auth_requests
-            WHERE license_id = ? AND device_id = ?
-            ORDER BY id DESC LIMIT 1
-            """,
-            (lic["id"], device_id),
-        ).fetchone()
-    if not row:
+    auth = db.get_latest_device_auth(lic["id"], device_id)
+    if not auth:
         return {"status": "none", "message": "Нет заявки на устройство"}
-    auth = dict(row)
     if auth["status"] == "approved":
         return _issue_session(lic, device_id, auth.get("device_label") or "", is_new=True)
     if auth["status"] == "rejected":
@@ -286,9 +278,12 @@ def sync_pull(auth: tuple[int, str] = Depends(auth_session)) -> dict:
     db.touch_sync(license_id, device_id)
     if not snap:
         return {"revision": 0, "payload": None, "updated_at": None}
+    payload = snap["payload_json"]
+    if isinstance(payload, str):
+        payload = json.loads(payload)
     return {
         "revision": int(snap["revision"]),
-        "payload": json.loads(snap["payload_json"]),
+        "payload": payload,
         "updated_at": snap["updated_at"],
         "updated_by_device": snap["updated_by_device"],
     }

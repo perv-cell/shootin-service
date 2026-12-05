@@ -1,13 +1,144 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
-from app.config import DB_PATH
+from psycopg import Connection
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
+
+from app.config import settings
+
+SCHEMA_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS licenses (
+        id BIGSERIAL PRIMARY KEY,
+        uuid TEXT NOT NULL UNIQUE,
+        key_hash TEXT NOT NULL UNIQUE,
+        key_hint TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active'
+            CHECK (status IN ('active', 'revoked')),
+        label TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS access_requests (
+        id BIGSERIAL PRIMARY KEY,
+        uuid TEXT NOT NULL UNIQUE,
+        request_code TEXT NOT NULL UNIQUE,
+        device_id TEXT NOT NULL,
+        device_label TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'approved', 'rejected')),
+        created_at TEXT NOT NULL,
+        decided_at TEXT,
+        license_id BIGINT REFERENCES licenses(id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS devices (
+        id BIGSERIAL PRIMARY KEY,
+        uuid TEXT NOT NULL UNIQUE,
+        license_id BIGINT NOT NULL REFERENCES licenses(id) ON DELETE CASCADE,
+        device_id TEXT NOT NULL,
+        device_label TEXT NOT NULL DEFAULT '',
+        device_token_hash TEXT NOT NULL,
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        last_sync_at TEXT,
+        UNIQUE (license_id, device_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sync_snapshots (
+        license_id BIGINT PRIMARY KEY REFERENCES licenses(id) ON DELETE CASCADE,
+        payload_json JSONB NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL,
+        updated_by_device TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS audit_log (
+        id BIGSERIAL PRIMARY KEY,
+        event TEXT NOT NULL,
+        details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS device_auth_requests (
+        id BIGSERIAL PRIMARY KEY,
+        uuid TEXT NOT NULL UNIQUE,
+        license_id BIGINT NOT NULL REFERENCES licenses(id) ON DELETE CASCADE,
+        device_id TEXT NOT NULL,
+        device_label TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'approved', 'rejected')),
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS notify_outbox (
+        id BIGSERIAL PRIMARY KEY,
+        kind TEXT NOT NULL,
+        payload_json JSONB NOT NULL,
+        created_at TEXT NOT NULL,
+        delivered_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS issued_keys (
+        request_code TEXT PRIMARY KEY,
+        access_key TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        consumed_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS approval_votes (
+        id BIGSERIAL PRIMARY KEY,
+        subject_type TEXT NOT NULL
+            CHECK (subject_type IN ('access', 'device')),
+        subject_id BIGINT NOT NULL,
+        telegram_user_id BIGINT NOT NULL,
+        decision TEXT NOT NULL
+            CHECK (decision IN ('approve', 'reject')),
+        created_at TEXT NOT NULL,
+        UNIQUE (subject_type, subject_id, telegram_user_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS approvers (
+        telegram_user_id BIGINT PRIMARY KEY,
+        display_name TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        created_by BIGINT
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_access_requests_device_pending
+        ON access_requests (device_id)
+        WHERE status = 'pending'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_device_auth_pending
+        ON device_auth_requests (license_id, device_id)
+        WHERE status = 'pending'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_notify_outbox_undelivered
+        ON notify_outbox (id)
+        WHERE delivered_at IS NULL
+    """,
+]
 
 
 def _now() -> str:
@@ -18,146 +149,65 @@ def _uid() -> str:
     return str(uuid.uuid4())
 
 
+def _as_json(value: Any) -> Any:
+    """JSONB может прийти уже как dict; TEXT — как str."""
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode()
+    if isinstance(value, str):
+        return json.loads(value)
+    return value
+
+
 class ServerDB:
-    def __init__(self, path=DB_PATH) -> None:
-        self.path = path
+    def __init__(self, dsn: str | None = None) -> None:
+        self.dsn = dsn or settings.database_url
+        self._pool: ConnectionPool | None = None
+
+    def _ensure_pool(self) -> ConnectionPool:
+        if self._pool is None:
+            self._pool = ConnectionPool(
+                conninfo=self.dsn,
+                min_size=1,
+                max_size=10,
+                kwargs={"row_factory": dict_row},
+                open=True,
+            )
+        return self._pool
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        try:
+    def connect(self) -> Iterator[Connection]:
+        pool = self._ensure_pool()
+        with pool.connection() as conn:
             yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.close()
+            self._pool = None
 
     def initialize(self) -> None:
         with self.connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS access_requests (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    uuid TEXT NOT NULL UNIQUE,
-                    request_code TEXT NOT NULL UNIQUE,
-                    device_id TEXT NOT NULL,
-                    device_label TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'pending'
-                        CHECK(status IN ('pending', 'approved', 'rejected')),
-                    created_at TEXT NOT NULL,
-                    decided_at TEXT,
-                    license_id INTEGER
-                );
-
-                CREATE TABLE IF NOT EXISTS licenses (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    uuid TEXT NOT NULL UNIQUE,
-                    key_hash TEXT NOT NULL UNIQUE,
-                    key_hint TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'active'
-                        CHECK(status IN ('active', 'revoked')),
-                    label TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    revoked_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS devices (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    uuid TEXT NOT NULL UNIQUE,
-                    license_id INTEGER NOT NULL REFERENCES licenses(id) ON DELETE CASCADE,
-                    device_id TEXT NOT NULL,
-                    device_label TEXT NOT NULL DEFAULT '',
-                    device_token_hash TEXT NOT NULL,
-                    first_seen_at TEXT NOT NULL,
-                    last_seen_at TEXT NOT NULL,
-                    last_sync_at TEXT,
-                    UNIQUE(license_id, device_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS sync_snapshots (
-                    license_id INTEGER PRIMARY KEY REFERENCES licenses(id) ON DELETE CASCADE,
-                    payload_json TEXT NOT NULL,
-                    revision INTEGER NOT NULL DEFAULT 1,
-                    updated_at TEXT NOT NULL,
-                    updated_by_device TEXT NOT NULL DEFAULT ''
-                );
-
-                CREATE TABLE IF NOT EXISTS audit_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    event TEXT NOT NULL,
-                    details_json TEXT NOT NULL DEFAULT '{}',
-                    created_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS device_auth_requests (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    uuid TEXT NOT NULL UNIQUE,
-                    license_id INTEGER NOT NULL REFERENCES licenses(id) ON DELETE CASCADE,
-                    device_id TEXT NOT NULL,
-                    device_label TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'pending'
-                        CHECK(status IN ('pending', 'approved', 'rejected')),
-                    created_at TEXT NOT NULL,
-                    decided_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS notify_outbox (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    kind TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    delivered_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS issued_keys (
-                    request_code TEXT PRIMARY KEY,
-                    access_key TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    consumed_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS approval_votes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    subject_type TEXT NOT NULL
-                        CHECK(subject_type IN ('access', 'device')),
-                    subject_id INTEGER NOT NULL,
-                    telegram_user_id INTEGER NOT NULL,
-                    decision TEXT NOT NULL
-                        CHECK(decision IN ('approve', 'reject')),
-                    created_at TEXT NOT NULL,
-                    UNIQUE(subject_type, subject_id, telegram_user_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS approvers (
-                    telegram_user_id INTEGER PRIMARY KEY,
-                    display_name TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    created_by INTEGER
-                );
-                """
-            )
+            for stmt in SCHEMA_STATEMENTS:
+                conn.execute(stmt)
 
     def audit(self, event: str, details: dict[str, Any]) -> None:
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO audit_log (event, details_json, created_at) VALUES (?, ?, ?)",
-                (event, json.dumps(details, ensure_ascii=False), _now()),
+                "INSERT INTO audit_log (event, details_json, created_at) VALUES (%s, %s, %s)",
+                (event, Jsonb(details), _now()),
             )
 
     def enqueue_notify(self, kind: str, payload: dict[str, Any]) -> int:
         with self.connect() as conn:
-            cur = conn.execute(
+            row = conn.execute(
                 """
                 INSERT INTO notify_outbox (kind, payload_json, created_at)
-                VALUES (?, ?, ?)
+                VALUES (%s, %s, %s)
+                RETURNING id
                 """,
-                (kind, json.dumps(payload, ensure_ascii=False), _now()),
-            )
-            return int(cur.lastrowid)
+                (kind, Jsonb(payload), _now()),
+            ).fetchone()
+            return int(row["id"])
 
     def list_undelivered_notifications(self, limit: int = 50) -> list[dict]:
         with self.connect() as conn:
@@ -166,21 +216,21 @@ class ServerDB:
                 SELECT * FROM notify_outbox
                 WHERE delivered_at IS NULL
                 ORDER BY id ASC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (limit,),
             ).fetchall()
             result = []
             for r in rows:
                 item = dict(r)
-                item["payload"] = json.loads(item.pop("payload_json"))
+                item["payload"] = _as_json(item.pop("payload_json"))
                 result.append(item)
             return result
 
     def ack_notification(self, notify_id: int) -> None:
         with self.connect() as conn:
             conn.execute(
-                "UPDATE notify_outbox SET delivered_at = ? WHERE id = ?",
+                "UPDATE notify_outbox SET delivered_at = %s WHERE id = %s",
                 (_now(), notify_id),
             )
 
@@ -189,10 +239,10 @@ class ServerDB:
             conn.execute(
                 """
                 INSERT INTO issued_keys (request_code, access_key, created_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(request_code) DO UPDATE SET
-                    access_key = excluded.access_key,
-                    created_at = excluded.created_at,
+                VALUES (%s, %s, %s)
+                ON CONFLICT (request_code) DO UPDATE SET
+                    access_key = EXCLUDED.access_key,
+                    created_at = EXCLUDED.created_at,
                     consumed_at = NULL
                 """,
                 (request_code, access_key, _now()),
@@ -203,14 +253,14 @@ class ServerDB:
             row = conn.execute(
                 """
                 SELECT access_key FROM issued_keys
-                WHERE request_code = ? AND consumed_at IS NULL
+                WHERE request_code = %s AND consumed_at IS NULL
                 """,
                 (request_code,),
             ).fetchone()
             if not row:
                 return None
             conn.execute(
-                "UPDATE issued_keys SET consumed_at = ? WHERE request_code = ?",
+                "UPDATE issued_keys SET consumed_at = %s WHERE request_code = %s",
                 (_now(), request_code),
             )
             return row["access_key"]
@@ -218,7 +268,7 @@ class ServerDB:
     def get_license(self, license_id: int) -> Optional[dict]:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM licenses WHERE id = ?", (license_id,)
+                "SELECT * FROM licenses WHERE id = %s", (license_id,)
             ).fetchone()
             return dict(row) if row else None
 
@@ -245,7 +295,7 @@ class ServerDB:
         """True если добавлен новый, False если уже был."""
         with self.connect() as conn:
             existing = conn.execute(
-                "SELECT 1 FROM approvers WHERE telegram_user_id = ?",
+                "SELECT 1 FROM approvers WHERE telegram_user_id = %s",
                 (int(telegram_user_id),),
             ).fetchone()
             if existing:
@@ -253,7 +303,7 @@ class ServerDB:
             conn.execute(
                 """
                 INSERT INTO approvers (telegram_user_id, display_name, created_at, created_by)
-                VALUES (?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s)
                 """,
                 (int(telegram_user_id), display_name.strip()[:80], _now(), created_by),
             )
@@ -262,7 +312,7 @@ class ServerDB:
     def remove_approver(self, telegram_user_id: int) -> bool:
         with self.connect() as conn:
             cur = conn.execute(
-                "DELETE FROM approvers WHERE telegram_user_id = ?",
+                "DELETE FROM approvers WHERE telegram_user_id = %s",
                 (int(telegram_user_id),),
             )
             return cur.rowcount > 0
@@ -277,16 +327,16 @@ class ServerDB:
                 """
                 INSERT INTO approval_votes
                     (subject_type, subject_id, telegram_user_id, decision, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(subject_type, subject_id, telegram_user_id)
-                DO UPDATE SET decision = excluded.decision, created_at = excluded.created_at
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (subject_type, subject_id, telegram_user_id)
+                DO UPDATE SET decision = EXCLUDED.decision, created_at = EXCLUDED.created_at
                 """,
                 (subject_type, subject_id, int(telegram_user_id), decision, now),
             )
             rows = conn.execute(
                 """
                 SELECT telegram_user_id, decision FROM approval_votes
-                WHERE subject_type = ? AND subject_id = ?
+                WHERE subject_type = %s AND subject_id = %s
                 """,
                 (subject_type, subject_id),
             ).fetchall()
@@ -304,41 +354,38 @@ class ServerDB:
     def create_request(self, request_code: str, device_id: str, device_label: str) -> dict:
         now = _now()
         with self.connect() as conn:
-            # не плодим дубликаты pending с одного устройства
             existing = conn.execute(
                 """
                 SELECT * FROM access_requests
-                WHERE device_id = ? AND status = 'pending'
+                WHERE device_id = %s AND status = 'pending'
                 ORDER BY id DESC LIMIT 1
                 """,
                 (device_id,),
             ).fetchone()
             if existing:
                 return dict(existing)
-            cur = conn.execute(
+            row = conn.execute(
                 """
                 INSERT INTO access_requests
                     (uuid, request_code, device_id, device_label, status, created_at)
-                VALUES (?, ?, ?, ?, 'pending', ?)
+                VALUES (%s, %s, %s, %s, 'pending', %s)
+                RETURNING *
                 """,
                 (_uid(), request_code, device_id, device_label.strip()[:80], now),
-            )
-            row = conn.execute(
-                "SELECT * FROM access_requests WHERE id = ?", (cur.lastrowid,)
             ).fetchone()
             return dict(row)
 
     def get_request(self, request_id: int) -> Optional[dict]:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM access_requests WHERE id = ?", (request_id,)
+                "SELECT * FROM access_requests WHERE id = %s", (request_id,)
             ).fetchone()
             return dict(row) if row else None
 
     def get_request_by_code(self, code: str) -> Optional[dict]:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM access_requests WHERE request_code = ?",
+                "SELECT * FROM access_requests WHERE request_code = %s",
                 (code.strip().upper(),),
             ).fetchone()
             return dict(row) if row else None
@@ -348,8 +395,8 @@ class ServerDB:
             conn.execute(
                 """
                 UPDATE access_requests
-                SET status = 'rejected', decided_at = ?
-                WHERE id = ? AND status = 'pending'
+                SET status = 'rejected', decided_at = %s
+                WHERE id = %s AND status = 'pending'
                 """,
                 (_now(), request_id),
             )
@@ -360,24 +407,25 @@ class ServerDB:
         now = _now()
         with self.connect() as conn:
             req = conn.execute(
-                "SELECT * FROM access_requests WHERE id = ? AND status = 'pending'",
+                "SELECT * FROM access_requests WHERE id = %s AND status = 'pending'",
                 (request_id,),
             ).fetchone()
             if not req:
                 return None
-            cur = conn.execute(
+            lic = conn.execute(
                 """
                 INSERT INTO licenses (uuid, key_hash, key_hint, status, label, created_at)
-                VALUES (?, ?, ?, 'active', ?, ?)
+                VALUES (%s, %s, %s, 'active', %s, %s)
+                RETURNING id
                 """,
                 (_uid(), key_hash, key_hint, label or f"req-{req['request_code']}", now),
-            )
-            license_id = int(cur.lastrowid)
+            ).fetchone()
+            license_id = int(lic["id"])
             conn.execute(
                 """
                 UPDATE access_requests
-                SET status = 'approved', decided_at = ?, license_id = ?
-                WHERE id = ?
+                SET status = 'approved', decided_at = %s, license_id = %s
+                WHERE id = %s
                 """,
                 (now, license_id, request_id),
             )
@@ -388,7 +436,7 @@ class ServerDB:
             row = conn.execute(
                 """
                 SELECT * FROM access_requests
-                WHERE request_code = ? AND device_id = ?
+                WHERE request_code = %s AND device_id = %s
                 """,
                 (request_code.strip().upper(), device_id),
             ).fetchone()
@@ -397,7 +445,7 @@ class ServerDB:
     def find_license_by_hash(self, key_hash: str) -> Optional[dict]:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM licenses WHERE key_hash = ? AND status = 'active'",
+                "SELECT * FROM licenses WHERE key_hash = %s AND status = 'active'",
                 (key_hash,),
             ).fetchone()
             return dict(row) if row else None
@@ -406,8 +454,8 @@ class ServerDB:
         with self.connect() as conn:
             conn.execute(
                 """
-                UPDATE licenses SET status = 'revoked', revoked_at = ?
-                WHERE id = ?
+                UPDATE licenses SET status = 'revoked', revoked_at = %s
+                WHERE id = %s
                 """,
                 (_now(), license_id),
             )
@@ -415,7 +463,7 @@ class ServerDB:
     def count_devices(self, license_id: int) -> int:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS c FROM devices WHERE license_id = ?",
+                "SELECT COUNT(*) AS c FROM devices WHERE license_id = %s",
                 (license_id,),
             ).fetchone()
             return int(row["c"])
@@ -424,7 +472,7 @@ class ServerDB:
         with self.connect() as conn:
             row = conn.execute(
                 """
-                SELECT * FROM devices WHERE license_id = ? AND device_id = ?
+                SELECT * FROM devices WHERE license_id = %s AND device_id = %s
                 """,
                 (license_id, device_id),
             ).fetchone()
@@ -442,25 +490,25 @@ class ServerDB:
         existing = self.get_device(license_id, device_id)
         with self.connect() as conn:
             if existing:
-                conn.execute(
+                row = conn.execute(
                     """
                     UPDATE devices
-                    SET last_seen_at = ?, device_label = COALESCE(NULLIF(?, ''), device_label),
-                        device_token_hash = ?
-                    WHERE id = ?
+                    SET last_seen_at = %s,
+                        device_label = COALESCE(NULLIF(%s, ''), device_label),
+                        device_token_hash = %s
+                    WHERE id = %s
+                    RETURNING *
                     """,
                     (now, device_label, device_token_hash, existing["id"]),
-                )
-                row = conn.execute(
-                    "SELECT * FROM devices WHERE id = ?", (existing["id"],)
                 ).fetchone()
                 return dict(row), False
-            cur = conn.execute(
+            row = conn.execute(
                 """
                 INSERT INTO devices
                     (uuid, license_id, device_id, device_label, device_token_hash,
                      first_seen_at, last_seen_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                RETURNING *
                 """,
                 (
                     _uid(),
@@ -471,9 +519,6 @@ class ServerDB:
                     now,
                     now,
                 ),
-            )
-            row = conn.execute(
-                "SELECT * FROM devices WHERE id = ?", (cur.lastrowid,)
             ).fetchone()
             return dict(row), True
 
@@ -481,7 +526,7 @@ class ServerDB:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT * FROM devices WHERE license_id = ?
+                SELECT * FROM devices WHERE license_id = %s
                 ORDER BY last_seen_at DESC
                 """,
                 (license_id,),
@@ -495,7 +540,7 @@ class ServerDB:
             row = conn.execute(
                 """
                 SELECT * FROM device_auth_requests
-                WHERE license_id = ? AND device_id = ? AND status = 'pending'
+                WHERE license_id = %s AND device_id = %s AND status = 'pending'
                 ORDER BY id DESC LIMIT 1
                 """,
                 (license_id, device_id),
@@ -505,7 +550,21 @@ class ServerDB:
     def get_device_auth(self, auth_id: int) -> Optional[dict]:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM device_auth_requests WHERE id = ?", (auth_id,)
+                "SELECT * FROM device_auth_requests WHERE id = %s", (auth_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_latest_device_auth(
+        self, license_id: int, device_id: str
+    ) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM device_auth_requests
+                WHERE license_id = %s AND device_id = %s
+                ORDER BY id DESC LIMIT 1
+                """,
+                (license_id, device_id),
             ).fetchone()
             return dict(row) if row else None
 
@@ -517,16 +576,14 @@ class ServerDB:
             return existing
         now = _now()
         with self.connect() as conn:
-            cur = conn.execute(
+            row = conn.execute(
                 """
                 INSERT INTO device_auth_requests
                     (uuid, license_id, device_id, device_label, status, created_at)
-                VALUES (?, ?, ?, ?, 'pending', ?)
+                VALUES (%s, %s, %s, %s, 'pending', %s)
+                RETURNING *
                 """,
                 (_uid(), license_id, device_id, device_label.strip()[:80], now),
-            )
-            row = conn.execute(
-                "SELECT * FROM device_auth_requests WHERE id = ?", (cur.lastrowid,)
             ).fetchone()
             return dict(row)
 
@@ -534,31 +591,29 @@ class ServerDB:
         now = _now()
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM device_auth_requests WHERE id = ? AND status = 'pending'",
+                "SELECT * FROM device_auth_requests WHERE id = %s AND status = 'pending'",
                 (auth_id,),
             ).fetchone()
             if not row:
                 return None
             status = "approved" if approve else "rejected"
-            conn.execute(
+            row = conn.execute(
                 """
                 UPDATE device_auth_requests
-                SET status = ?, decided_at = ?
-                WHERE id = ?
+                SET status = %s, decided_at = %s
+                WHERE id = %s
+                RETURNING *
                 """,
                 (status, now, auth_id),
-            )
-            row = conn.execute(
-                "SELECT * FROM device_auth_requests WHERE id = ?", (auth_id,)
             ).fetchone()
-            return dict(row)
+            return dict(row) if row else None
 
     def touch_sync(self, license_id: int, device_id: str) -> None:
         with self.connect() as conn:
             conn.execute(
                 """
-                UPDATE devices SET last_seen_at = ?, last_sync_at = ?
-                WHERE license_id = ? AND device_id = ?
+                UPDATE devices SET last_seen_at = %s, last_sync_at = %s
+                WHERE license_id = %s AND device_id = %s
                 """,
                 (_now(), _now(), license_id, device_id),
             )
@@ -566,7 +621,7 @@ class ServerDB:
     def get_snapshot(self, license_id: int) -> Optional[dict]:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM sync_snapshots WHERE license_id = ?",
+                "SELECT * FROM sync_snapshots WHERE license_id = %s",
                 (license_id,),
             ).fetchone()
             return dict(row) if row else None
@@ -577,7 +632,7 @@ class ServerDB:
         now = _now()
         with self.connect() as conn:
             current = conn.execute(
-                "SELECT * FROM sync_snapshots WHERE license_id = ?",
+                "SELECT * FROM sync_snapshots WHERE license_id = %s",
                 (license_id,),
             ).fetchone()
             if current is None:
@@ -585,9 +640,9 @@ class ServerDB:
                     """
                     INSERT INTO sync_snapshots
                         (license_id, payload_json, revision, updated_at, updated_by_device)
-                    VALUES (?, ?, 1, ?, ?)
+                    VALUES (%s, %s, 1, %s, %s)
                     """,
-                    (license_id, json.dumps(payload, ensure_ascii=False), now, device_id),
+                    (license_id, Jsonb(payload), now, device_id),
                 )
                 rev = 1
             else:
@@ -596,7 +651,7 @@ class ServerDB:
                     return {
                         "conflict": True,
                         "revision": int(current["revision"]),
-                        "payload": json.loads(current["payload_json"]),
+                        "payload": _as_json(current["payload_json"]),
                         "updated_at": current["updated_at"],
                         "updated_by_device": current["updated_by_device"],
                     }
@@ -604,16 +659,10 @@ class ServerDB:
                 conn.execute(
                     """
                     UPDATE sync_snapshots
-                    SET payload_json = ?, revision = ?, updated_at = ?, updated_by_device = ?
-                    WHERE license_id = ?
+                    SET payload_json = %s, revision = %s, updated_at = %s, updated_by_device = %s
+                    WHERE license_id = %s
                     """,
-                    (
-                        json.dumps(payload, ensure_ascii=False),
-                        rev,
-                        now,
-                        device_id,
-                        license_id,
-                    ),
+                    (Jsonb(payload), rev, now, device_id, license_id),
                 )
             return {
                 "conflict": False,

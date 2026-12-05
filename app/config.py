@@ -7,8 +7,6 @@ from pydantic import field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = BASE_DIR / "data"
-DB_PATH = DATA_DIR / "server.db"
 
 
 def _parse_id_list(value: object) -> List[int]:
@@ -94,6 +92,10 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # PostgreSQL DSN, например:
+    # postgresql://user:pass@localhost:5432/shooting_sync
+    database_url: str = "postgresql://postgres:postgres@127.0.0.1:5432/shooting_sync"
+
     # Общий секрет приложения (хэш ключей, сессии)
     app_secret: str = "dev-secret-change-me"
     # Токен для Telegram-бота / админ-API (отдельный процесс)
@@ -153,4 +155,3 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
-DATA_DIR.mkdir(parents=True, exist_ok=True)
