@@ -73,7 +73,15 @@ def auth_session(
     parsed = parse_session_token(token, settings.app_secret)
     if not parsed:
         raise HTTPException(401, "Сессия недействительна или истекла")
-    return parsed
+    license_id, device_id = parsed
+    lic = db.get_license(license_id)
+    if not lic or lic.get("status") != "active":
+        raise HTTPException(401, "Ключ отозван. Войдите заново после новой выдачи.")
+    return license_id, device_id
+
+
+class RevokeBody(BaseModel):
+    telegram_user_id: int
 
 
 def auth_admin(x_admin_token: Optional[str] = Header(default=None)) -> None:
@@ -93,6 +101,7 @@ app = FastAPI(title="Огневая кафедра Sync API", version="1.1.0", l
 
 
 @app.get("/health")
+@app.get("/v1/health")
 def health() -> dict:
     return {"ok": True, "service": "shooting-sync"}
 
@@ -456,6 +465,91 @@ def admin_add_approver(body: AddApproverBody, _: None = Depends(auth_admin)) -> 
         "created": created,
         "approver_telegram_ids": all_approver_ids(),
     }
+
+
+@app.get("/v1/admin/licenses")
+def admin_list_licenses(
+    _: None = Depends(auth_admin), status: str = "active"
+) -> dict:
+    allowed = {"active", "revoked", "all"}
+    if status not in allowed:
+        raise HTTPException(400, f"status: {', '.join(sorted(allowed))}")
+    items = db.list_licenses(None if status == "all" else status)
+    return {
+        "items": [
+            {
+                "license_id": int(row["id"]),
+                "key_hint": row.get("key_hint") or "",
+                "label": row.get("label") or "",
+                "status": row.get("status"),
+                "devices_count": int(row.get("devices_count") or 0),
+                "created_at": row.get("created_at"),
+                "revoked_at": row.get("revoked_at"),
+            }
+            for row in items
+        ]
+    }
+
+
+@app.post("/v1/admin/licenses/{license_id}/revoke")
+def admin_revoke_license(
+    license_id: int, body: RevokeBody, _: None = Depends(auth_admin)
+) -> dict:
+    """Отзыв ключа одним подтверждающим — без кворума (в отличие от выдачи)."""
+    _ensure_approver(body.telegram_user_id)
+    lic = db.get_license(license_id)
+    if not lic:
+        raise HTTPException(404, "Ключ не найден")
+    if lic.get("status") != "active":
+        return {
+            "ok": True,
+            "already_revoked": True,
+            "license_id": license_id,
+            "key_hint": lic.get("key_hint") or "",
+            "message": "Ключ уже был отозван",
+        }
+    revoked = db.revoke_license(license_id)
+    if not revoked:
+        raise HTTPException(409, "Не удалось отозвать (гонка состояний)")
+    devices = db.list_devices(license_id)
+    db.audit(
+        "license_revoked",
+        {
+            "license_id": license_id,
+            "by": body.telegram_user_id,
+            "key_hint": revoked.get("key_hint"),
+            "devices": len(devices),
+        },
+    )
+    db.enqueue_notify(
+        "license_revoked",
+        {
+            "license_id": license_id,
+            "key_hint": revoked.get("key_hint") or "",
+            "by_telegram_user_id": body.telegram_user_id,
+            "devices_count": len(devices),
+        },
+    )
+    return {
+        "ok": True,
+        "already_revoked": False,
+        "license_id": license_id,
+        "key_hint": revoked.get("key_hint") or "",
+        "devices_count": len(devices),
+        "message": "Ключ отозван. Синхронизация по нему больше невозможна.",
+    }
+
+
+@app.post("/v1/access/logout")
+def access_logout(auth: tuple[int, str] = Depends(auth_session)) -> dict:
+    """Клиент выходит из онлайн: снимаем регистрацию этого устройства."""
+    license_id, device_id = auth
+    removed = db.remove_device(license_id, device_id)
+    db.audit(
+        "client_logout",
+        {"license_id": license_id, "device_id": device_id, "removed": removed},
+    )
+    return {"ok": True, "removed": removed, "message": "Устройство отвязано от ключа"}
 
 
 @app.get("/v1/admin/outbox")

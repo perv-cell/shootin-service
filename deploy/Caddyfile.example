@@ -1,0 +1,16 @@
+# Пример для VPS: Caddy на 80/443 → shootin-service на 127.0.0.1:8080
+#
+# Подставьте свой домен (sslip.io / свой DNS).
+# Установка: скопируйте в /etc/caddy/Caddyfile и:
+#   sudo systemctl reload caddy
+#
+# Проверки на сервере:
+#   curl -sS http://127.0.0.1:8080/health
+#   curl -vk https://146-103-121-82.sslip.io/health
+#   sudo systemctl status caddy
+#   journalctl -u caddy -n 80 --no-pager
+
+146-103-121-82.sslip.io {
+	encode gzip
+	reverse_proxy 127.0.0.1:8080
+}

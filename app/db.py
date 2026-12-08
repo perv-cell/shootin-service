@@ -272,6 +272,30 @@ class ServerDB:
             ).fetchone()
             return dict(row) if row else None
 
+    def list_licenses(self, status: Optional[str] = "active") -> list[dict]:
+        with self.connect() as conn:
+            if status:
+                rows = conn.execute(
+                    """
+                    SELECT l.*,
+                           (SELECT COUNT(*) FROM devices d WHERE d.license_id = l.id) AS devices_count
+                    FROM licenses l
+                    WHERE l.status = %s
+                    ORDER BY l.created_at DESC
+                    """,
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT l.*,
+                           (SELECT COUNT(*) FROM devices d WHERE d.license_id = l.id) AS devices_count
+                    FROM licenses l
+                    ORDER BY l.created_at DESC
+                    """
+                ).fetchall()
+            return [dict(r) for r in rows]
+
     def list_db_approver_ids(self) -> list[int]:
         with self.connect() as conn:
             rows = conn.execute(
@@ -450,15 +474,30 @@ class ServerDB:
             ).fetchone()
             return dict(row) if row else None
 
-    def revoke_license(self, license_id: int) -> None:
+    def revoke_license(self, license_id: int) -> Optional[dict]:
+        """Отзывает активный ключ. None если уже отозван или не найден."""
         with self.connect() as conn:
-            conn.execute(
+            row = conn.execute(
                 """
                 UPDATE licenses SET status = 'revoked', revoked_at = %s
-                WHERE id = %s
+                WHERE id = %s AND status = 'active'
+                RETURNING *
                 """,
                 (_now(), license_id),
-            )
+            ).fetchone()
+            return dict(row) if row else None
+
+    def remove_device(self, license_id: int, device_id: str) -> bool:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                DELETE FROM devices
+                WHERE license_id = %s AND device_id = %s
+                RETURNING id
+                """,
+                (license_id, device_id),
+            ).fetchone()
+            return row is not None
 
     def count_devices(self, license_id: int) -> int:
         with self.connect() as conn:
