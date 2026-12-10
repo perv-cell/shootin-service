@@ -103,6 +103,13 @@ SCHEMA_STATEMENTS = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS license_secrets (
+        license_id BIGINT PRIMARY KEY REFERENCES licenses(id) ON DELETE CASCADE,
+        access_key TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS approval_votes (
         id BIGSERIAL PRIMARY KEY,
         subject_type TEXT NOT NULL
@@ -137,6 +144,87 @@ SCHEMA_STATEMENTS = [
     CREATE INDEX IF NOT EXISTS idx_notify_outbox_undelivered
         ON notify_outbox (id)
         WHERE delivered_at IS NULL
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS teachers (
+        id BIGSERIAL PRIMARY KEY,
+        full_name TEXT NOT NULL,
+        login TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'active', 'blocked')),
+        created_at TEXT NOT NULL,
+        created_by BIGINT,
+        decided_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS teacher_licenses (
+        teacher_id BIGINT PRIMARY KEY REFERENCES teachers(id) ON DELETE CASCADE,
+        license_id BIGINT NOT NULL UNIQUE REFERENCES licenses(id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS teacher_groups (
+        id BIGSERIAL PRIMARY KEY,
+        teacher_id BIGINT NOT NULL REFERENCES teachers(id) ON DELETE CASCADE,
+        group_name TEXT NOT NULL,
+        UNIQUE (teacher_id, group_name)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sync_history (
+        id BIGSERIAL PRIMARY KEY,
+        license_id BIGINT NOT NULL REFERENCES licenses(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL,
+        payload_json JSONB NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_by_device TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sync_proposals (
+        id BIGSERIAL PRIMARY KEY,
+        license_id BIGINT NOT NULL REFERENCES licenses(id) ON DELETE CASCADE,
+        device_id TEXT NOT NULL,
+        device_label TEXT NOT NULL DEFAULT '',
+        base_revision INTEGER NOT NULL,
+        payload_json JSONB NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'accepted', 'rejected')),
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS student_changes (
+        id BIGSERIAL PRIMARY KEY,
+        license_id BIGINT NOT NULL REFERENCES licenses(id) ON DELETE CASCADE,
+        teacher_id BIGINT NOT NULL,
+        action TEXT NOT NULL CHECK (action IN ('rename', 'delete')),
+        student_id BIGINT NOT NULL,
+        student_name TEXT NOT NULL,
+        new_name TEXT NOT NULL DEFAULT '',
+        group_name TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'accepted', 'rejected')),
+        created_by BIGINT NOT NULL,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS staff_groups (
+        id BIGSERIAL PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS staff_group_members (
+        group_id BIGINT NOT NULL REFERENCES staff_groups(id) ON DELETE CASCADE,
+        teacher_id BIGINT NOT NULL REFERENCES teachers(id) ON DELETE CASCADE,
+        PRIMARY KEY (group_id, teacher_id)
+    )
     """,
 ]
 
@@ -189,6 +277,25 @@ class ServerDB:
         with self.connect() as conn:
             for stmt in SCHEMA_STATEMENTS:
                 conn.execute(stmt)
+            conn.execute(
+                """
+                ALTER TABLE approval_votes
+                DROP CONSTRAINT IF EXISTS approval_votes_subject_type_check
+                """
+            )
+            conn.execute(
+                """
+                ALTER TABLE approval_votes
+                ADD CONSTRAINT approval_votes_subject_type_check
+                CHECK (subject_type IN ('access', 'device', 'teacher', 'teacher_remove', 'sync', 'student'))
+                """
+            )
+            conn.execute(
+                "ALTER TABLE teachers ADD COLUMN IF NOT EXISTS password_hash TEXT"
+            )
+            conn.execute(
+                "ALTER TABLE teachers ADD COLUMN IF NOT EXISTS removal_requested_at TEXT"
+            )
 
     def audit(self, event: str, details: dict[str, Any]) -> None:
         with self.connect() as conn:
@@ -375,6 +482,29 @@ class ServerDB:
             "reject_ids": reject_ids,
         }
 
+    def clear_votes(self, subject_type: str, subject_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                DELETE FROM approval_votes
+                WHERE subject_type = %s AND subject_id = %s
+                """,
+                (subject_type, subject_id),
+            )
+
+    def set_teacher_removal(self, teacher_id: int, requested: bool) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE teachers SET removal_requested_at = %s WHERE id = %s
+                """,
+                (_now() if requested else None, teacher_id),
+            )
+
+    def clear_license_devices(self, license_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM devices WHERE license_id = %s", (license_id,))
+
     def create_request(self, request_code: str, device_id: str, device_label: str) -> dict:
         now = _now()
         with self.connect() as conn:
@@ -484,6 +614,17 @@ class ServerDB:
                 RETURNING *
                 """,
                 (_now(), license_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def remove_device_row(self, row_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                DELETE FROM devices WHERE id = %s
+                RETURNING id, license_id, device_id, device_label
+                """,
+                (row_id,),
             ).fetchone()
             return dict(row) if row else None
 
@@ -709,4 +850,757 @@ class ServerDB:
                 "payload": payload,
                 "updated_at": now,
                 "updated_by_device": device_id,
+            }
+
+    def create_teacher(self, full_name: str, created_by: int, groups: list[str]) -> dict:
+        now = _now()
+        name = full_name.strip()[:80]
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO teachers (full_name, login, status, created_at, created_by)
+                VALUES (%s, %s, 'pending', %s, %s)
+                RETURNING *
+                """,
+                (name, f"tmp-{uuid.uuid4().hex[:10]}", now, int(created_by)),
+            ).fetchone()
+            teacher_id = int(row["id"])
+            login = f"t{teacher_id}"
+            conn.execute(
+                "UPDATE teachers SET login = %s WHERE id = %s", (login, teacher_id)
+            )
+            for group in groups:
+                label = group.strip()[:80]
+                if not label:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO teacher_groups (teacher_id, group_name)
+                    VALUES (%s, %s)
+                    ON CONFLICT (teacher_id, group_name) DO NOTHING
+                    """,
+                    (teacher_id, label),
+                )
+            fresh = conn.execute(
+                "SELECT * FROM teachers WHERE id = %s", (teacher_id,)
+            ).fetchone()
+            return dict(fresh)
+
+    def list_teachers(self) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM teachers ORDER BY created_at DESC"
+            ).fetchall()
+            result = []
+            for row in rows:
+                item = dict(row)
+                item["groups"] = [
+                    g["group_name"]
+                    for g in conn.execute(
+                        "SELECT group_name FROM teacher_groups WHERE teacher_id = %s ORDER BY id",
+                        (item["id"],),
+                    ).fetchall()
+                ]
+                link = conn.execute(
+                    "SELECT license_id FROM teacher_licenses WHERE teacher_id = %s",
+                    (item["id"],),
+                ).fetchone()
+                item["license_id"] = int(link["license_id"]) if link else None
+                result.append(item)
+            return result
+
+    def get_teacher(self, teacher_id: int) -> Optional[dict]:
+        for item in self.list_teachers():
+            if int(item["id"]) == int(teacher_id):
+                return item
+        return None
+
+    def teacher_by_license(self, license_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT teacher_id FROM teacher_licenses WHERE license_id = %s",
+                (license_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return self.get_teacher(int(row["teacher_id"]))
+
+    def ensure_group_in_snapshot(self, license_id: int, group_name: str) -> bool:
+        """Кладёт взвод в снимок и помечает его правкой администратора. False, если он уже там."""
+        label = group_name.strip()[:80]
+        if not label:
+            return False
+        current = self.get_snapshot(license_id)
+        payload = _as_json(current["payload_json"]) if current else {
+            "version": 1,
+            "groups": [],
+            "students": [],
+            "sessions": [],
+            "remarks": [],
+            "media": [],
+        }
+        if not isinstance(payload, dict):
+            payload = {"version": 1, "groups": [], "students": [], "sessions": [], "remarks": [], "media": []}
+        groups = list(payload.get("groups") or [])
+        key = label.casefold()
+        if any(str(group.get("name") or "").strip().casefold() == key for group in groups):
+            return False
+        next_id = 1
+        for group in groups:
+            try:
+                next_id = max(next_id, int(group.get("id") or 0) + 1)
+            except (TypeError, ValueError):
+                continue
+        now = _now()
+        groups.append(
+            {
+                "id": next_id,
+                "uuid": _uid(),
+                "name": label,
+                "description": "",
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+        payload["groups"] = groups
+        self.archive_and_apply_snapshot(license_id, payload, "admin")
+        return True
+
+    def drop_group_from_snapshot(self, license_id: int, group_name: str) -> bool:
+        """Убирает взвод и его учеников из снимка и помечает правку администратора."""
+        label = group_name.strip()
+        if not label:
+            return False
+        current = self.get_snapshot(license_id)
+        if not current:
+            return False
+        payload = _as_json(current["payload_json"])
+        if not isinstance(payload, dict):
+            return False
+        key = label.casefold()
+        removed_ids: set[int] = set()
+        groups = []
+        for group in payload.get("groups") or []:
+            if str(group.get("name") or "").strip().casefold() == key:
+                try:
+                    removed_ids.add(int(group.get("id")))
+                except (TypeError, ValueError):
+                    pass
+                continue
+            groups.append(group)
+        if len(groups) == len(list(payload.get("groups") or [])):
+            return False
+        removed_students: set[int] = set()
+        students = []
+        for student in payload.get("students") or []:
+            try:
+                gid = int(student.get("group_id")) if student.get("group_id") is not None else None
+            except (TypeError, ValueError):
+                gid = None
+            if gid in removed_ids:
+                try:
+                    removed_students.add(int(student.get("id")))
+                except (TypeError, ValueError):
+                    pass
+                continue
+            students.append(student)
+        removed_sessions: set[int] = set()
+        sessions = []
+        for session in payload.get("sessions") or []:
+            try:
+                sid = int(session.get("student_id"))
+            except (TypeError, ValueError):
+                sid = None
+            if sid in removed_students:
+                try:
+                    removed_sessions.add(int(session.get("id")))
+                except (TypeError, ValueError):
+                    pass
+                continue
+            sessions.append(session)
+        remarks = []
+        for remark in payload.get("remarks") or []:
+            try:
+                sid = int(remark.get("student_id")) if remark.get("student_id") is not None else None
+            except (TypeError, ValueError):
+                sid = None
+            try:
+                sess = int(remark.get("session_id")) if remark.get("session_id") is not None else None
+            except (TypeError, ValueError):
+                sess = None
+            if sid in removed_students or sess in removed_sessions:
+                continue
+            remarks.append(remark)
+        media = []
+        for item in payload.get("media") or []:
+            try:
+                sid = int(item.get("student_id")) if item.get("student_id") is not None else None
+            except (TypeError, ValueError):
+                sid = None
+            try:
+                sess = int(item.get("session_id")) if item.get("session_id") is not None else None
+            except (TypeError, ValueError):
+                sess = None
+            if sid in removed_students or sess in removed_sessions:
+                continue
+            media.append(item)
+        payload["groups"] = groups
+        payload["students"] = students
+        payload["sessions"] = sessions
+        payload["remarks"] = remarks
+        payload["media"] = media
+        self.archive_and_apply_snapshot(license_id, payload, "admin")
+        return True
+
+    def create_staff_group(self, name: str) -> dict:
+        label = name.strip()[:80]
+        if not label:
+            raise ValueError("Укажите название группы")
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO staff_groups (name, created_at)
+                VALUES (%s, %s)
+                ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+                RETURNING id, name
+                """,
+                (label, _now()),
+            ).fetchone()
+            return {"id": int(row["id"]), "name": row["name"]}
+
+    def list_staff_groups(self) -> list[dict]:
+        with self.connect() as conn:
+            groups = conn.execute(
+                "SELECT id, name FROM staff_groups ORDER BY name"
+            ).fetchall()
+            result = []
+            for group in groups:
+                members = conn.execute(
+                    """
+                    SELECT t.id, t.full_name, t.login
+                    FROM staff_group_members m
+                    JOIN teachers t ON t.id = m.teacher_id
+                    WHERE m.group_id = %s
+                    ORDER BY t.full_name
+                    """,
+                    (group["id"],),
+                ).fetchall()
+                result.append(
+                    {
+                        "id": int(group["id"]),
+                        "name": group["name"],
+                        "teachers": [
+                            {
+                                "teacher_id": int(m["id"]),
+                                "full_name": m["full_name"],
+                                "login": m["login"],
+                            }
+                            for m in members
+                        ],
+                    }
+                )
+            return result
+
+    def add_staff_member(self, group_id: int, teacher_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO staff_group_members (group_id, teacher_id)
+                VALUES (%s, %s)
+                ON CONFLICT DO NOTHING
+                """,
+                (group_id, teacher_id),
+            )
+
+    def remove_staff_member(self, group_id: int, teacher_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                DELETE FROM staff_group_members
+                WHERE group_id = %s AND teacher_id = %s
+                """,
+                (group_id, teacher_id),
+            )
+
+    def staff_group_names(self, teacher_id: int) -> list[str]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT g.name
+                FROM staff_group_members m
+                JOIN staff_groups g ON g.id = m.group_id
+                WHERE m.teacher_id = %s
+                ORDER BY g.name
+                """,
+                (teacher_id,),
+            ).fetchall()
+            return [r["name"] for r in rows]
+
+    def peer_teacher_ids(self, teacher_id: int) -> list[int]:
+        """Другие преподы из тех же общих групп."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT m2.teacher_id
+                FROM staff_group_members m1
+                JOIN staff_group_members m2 ON m2.group_id = m1.group_id
+                WHERE m1.teacher_id = %s AND m2.teacher_id <> %s
+                """,
+                (teacher_id, teacher_id),
+            ).fetchall()
+            return [int(r["teacher_id"]) for r in rows]
+
+    def add_teacher_group(self, teacher_id: int, group_name: str) -> None:
+        label = group_name.strip()[:80]
+        if not label:
+            return
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO teacher_groups (teacher_id, group_name)
+                VALUES (%s, %s)
+                ON CONFLICT (teacher_id, group_name) DO NOTHING
+                """,
+                (teacher_id, label),
+            )
+
+    def remove_teacher_group(self, teacher_id: int, group_name: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM teacher_groups WHERE teacher_id = %s AND group_name = %s",
+                (teacher_id, group_name.strip()),
+            )
+
+    def set_teacher_password(self, teacher_id: int, password_hash: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE teachers SET password_hash = %s WHERE id = %s",
+                (password_hash, teacher_id),
+            )
+
+    def teacher_by_login(self, login: str) -> Optional[dict]:
+        wanted = login.strip().casefold()
+        if not wanted:
+            return None
+        for item in self.list_teachers():
+            if str(item.get("login") or "").casefold() == wanted:
+                return item
+        return None
+
+    def rename_teacher(self, teacher_id: int, full_name: str) -> Optional[dict]:
+        name = full_name.strip()[:80]
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                UPDATE teachers SET full_name = %s WHERE id = %s
+                RETURNING id
+                """,
+                (name, teacher_id),
+            ).fetchone()
+            if not row:
+                return None
+            link = conn.execute(
+                "SELECT license_id FROM teacher_licenses WHERE teacher_id = %s",
+                (teacher_id,),
+            ).fetchone()
+            if link:
+                conn.execute(
+                    "UPDATE licenses SET label = %s WHERE id = %s",
+                    (name, int(link["license_id"])),
+                )
+        return self.get_teacher(teacher_id)
+
+    def delete_teacher(self, teacher_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM teachers WHERE id = %s", (teacher_id,))
+
+    def set_teacher_status(self, teacher_id: int, status: str) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                UPDATE teachers SET status = %s, decided_at = %s
+                WHERE id = %s
+                RETURNING *
+                """,
+                (status, _now(), teacher_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def bind_teacher_license(self, teacher_id: int, license_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO teacher_licenses (teacher_id, license_id)
+                VALUES (%s, %s)
+                ON CONFLICT (teacher_id) DO UPDATE SET license_id = EXCLUDED.license_id
+                """,
+                (teacher_id, license_id),
+            )
+
+    def create_license(self, key_hash: str, hint: str, label: str) -> int:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO licenses (uuid, key_hash, key_hint, status, label, created_at)
+                VALUES (%s, %s, %s, 'active', %s, %s)
+                RETURNING id
+                """,
+                (_uid(), key_hash, hint, label[:80], _now()),
+            ).fetchone()
+            return int(row["id"])
+
+    def save_license_secret(self, license_id: int, access_key: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO license_secrets (license_id, access_key, updated_at)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (license_id) DO UPDATE
+                SET access_key = EXCLUDED.access_key,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (license_id, access_key, _now()),
+            )
+
+    def get_license_secret(self, license_id: int) -> Optional[str]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT access_key FROM license_secrets WHERE license_id = %s",
+                (license_id,),
+            ).fetchone()
+            return str(row["access_key"]) if row else None
+
+    def rotate_license_key(self, license_id: int, key_hash: str, hint: str) -> None:
+        """Новый ключ на той же лицензии: снимок и история остаются, старые устройства снимаются."""
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE licenses
+                SET key_hash = %s, key_hint = %s, status = 'active', revoked_at = NULL
+                WHERE id = %s
+                """,
+                (key_hash, hint, license_id),
+            )
+            conn.execute("DELETE FROM devices WHERE license_id = %s", (license_id,))
+            conn.execute(
+                """
+                UPDATE sync_proposals
+                SET status = 'rejected', decided_at = %s
+                WHERE license_id = %s AND status = 'pending'
+                """,
+                (_now(), license_id),
+            )
+
+    def create_sync_proposal(
+        self,
+        license_id: int,
+        device_id: str,
+        device_label: str,
+        base_revision: int,
+        payload: dict,
+    ) -> dict:
+        now = _now()
+        with self.connect() as conn:
+            old = conn.execute(
+                """
+                SELECT id FROM sync_proposals
+                WHERE license_id = %s AND status = 'pending'
+                """,
+                (license_id,),
+            ).fetchall()
+            old_ids = [int(r["id"]) for r in old]
+            if old_ids:
+                conn.execute(
+                    """
+                    DELETE FROM approval_votes
+                    WHERE subject_type = 'sync' AND subject_id = ANY(%s)
+                    """,
+                    (old_ids,),
+                )
+            conn.execute(
+                """
+                UPDATE sync_proposals
+                SET status = 'rejected', decided_at = %s
+                WHERE license_id = %s AND status = 'pending'
+                """,
+                (now, license_id),
+            )
+            row = conn.execute(
+                """
+                INSERT INTO sync_proposals
+                    (license_id, device_id, device_label, base_revision,
+                     payload_json, status, created_at)
+                VALUES (%s, %s, %s, %s, %s, 'pending', %s)
+                RETURNING id, created_at
+                """,
+                (
+                    license_id,
+                    device_id,
+                    device_label[:80],
+                    base_revision,
+                    Jsonb(payload),
+                    now,
+                ),
+            ).fetchone()
+            return {
+                "id": int(row["id"]),
+                "status": "pending",
+                "created_at": row["created_at"],
+                "base_revision": base_revision,
+            }
+
+    def list_sync_proposals(self, status: str = "pending") -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, license_id, device_id, device_label, base_revision,
+                       status, created_at, decided_at, payload_json
+                FROM sync_proposals
+                WHERE status = %s
+                ORDER BY id DESC
+                LIMIT 30
+                """,
+                (status,),
+            ).fetchall()
+            items = []
+            for row in rows:
+                item = dict(row)
+                payload = _as_json(item.pop("payload_json"))
+                names: list[str] = []
+                seen: set[str] = set()
+                for group in (payload or {}).get("groups") or []:
+                    name = str(group.get("name") or "").strip()
+                    key = name.casefold()
+                    if not name or key in seen:
+                        continue
+                    seen.add(key)
+                    names.append(name)
+                item["groups"] = names
+                items.append(item)
+            return items
+
+    def get_sync_proposal(self, proposal_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM sync_proposals WHERE id = %s", (proposal_id,)
+            ).fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            item["payload"] = _as_json(item.pop("payload_json"))
+            return item
+
+    def latest_proposal(self, license_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, status, base_revision, created_at, decided_at
+                FROM sync_proposals
+                WHERE license_id = %s
+                ORDER BY id DESC LIMIT 1
+                """,
+                (license_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def latest_pending_proposal(self, license_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, status, base_revision, created_at
+                FROM sync_proposals
+                WHERE license_id = %s AND status = 'pending'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (license_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def create_student_change(
+        self,
+        license_id: int,
+        teacher_id: int,
+        action: str,
+        student_id: int,
+        student_name: str,
+        new_name: str,
+        group_name: str,
+        created_by: int,
+    ) -> dict:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO student_changes
+                    (license_id, teacher_id, action, student_id, student_name,
+                     new_name, group_name, status, created_by, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s)
+                RETURNING id
+                """,
+                (
+                    license_id,
+                    teacher_id,
+                    action,
+                    student_id,
+                    student_name[:80],
+                    (new_name or "")[:80],
+                    (group_name or "")[:80],
+                    int(created_by),
+                    _now(),
+                ),
+            ).fetchone()
+            return {"id": int(row["id"]), "status": "pending"}
+
+    def get_student_change(self, change_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM student_changes WHERE id = %s", (change_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def pending_student_change(self, license_id: int, student_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM student_changes
+                WHERE license_id = %s AND student_id = %s AND status = 'pending'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (license_id, student_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def mark_student_change(self, change_id: int, status: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE student_changes SET status = %s, decided_at = %s WHERE id = %s",
+                (status, _now(), change_id),
+            )
+
+    def mark_proposal(self, proposal_id: int, status: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE sync_proposals SET status = %s, decided_at = %s WHERE id = %s",
+                (status, _now(), proposal_id),
+            )
+
+    def archive_and_apply_snapshot(
+        self, license_id: int, payload: dict, device_id: str
+    ) -> dict:
+        current = self.get_snapshot(license_id)
+        now = _now()
+        with self.connect() as conn:
+            if current:
+                conn.execute(
+                    """
+                    INSERT INTO sync_history
+                        (license_id, revision, payload_json, created_at, updated_by_device)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (
+                        license_id,
+                        int(current["revision"]),
+                        Jsonb(_as_json(current["payload_json"])),
+                        now,
+                        current.get("updated_by_device") or "",
+                    ),
+                )
+                conn.execute(
+                    """
+                    DELETE FROM sync_history
+                    WHERE license_id = %s AND id NOT IN (
+                        SELECT id FROM sync_history
+                        WHERE license_id = %s
+                        ORDER BY id DESC
+                        LIMIT 20
+                    )
+                    """,
+                    (license_id, license_id),
+                )
+                rev = int(current["revision"]) + 1
+                conn.execute(
+                    """
+                    UPDATE sync_snapshots
+                    SET payload_json = %s, revision = %s, updated_at = %s, updated_by_device = %s
+                    WHERE license_id = %s
+                    """,
+                    (Jsonb(payload), rev, now, device_id, license_id),
+                )
+            else:
+                rev = 1
+                conn.execute(
+                    """
+                    INSERT INTO sync_snapshots
+                        (license_id, payload_json, revision, updated_at, updated_by_device)
+                    VALUES (%s, %s, 1, %s, %s)
+                    """,
+                    (license_id, Jsonb(payload), now, device_id),
+                )
+        return {"revision": rev, "updated_at": now}
+
+    def list_sync_history(self, license_id: int, limit: int = 5) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, license_id, revision, created_at, updated_by_device
+                FROM sync_history
+                WHERE license_id = %s
+                ORDER BY id DESC
+                LIMIT %s
+                """,
+                (license_id, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def rollback_snapshot(self, license_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            prev = conn.execute(
+                """
+                SELECT * FROM sync_history
+                WHERE license_id = %s
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (license_id,),
+            ).fetchone()
+            if not prev:
+                return None
+            current = conn.execute(
+                "SELECT * FROM sync_snapshots WHERE license_id = %s",
+                (license_id,),
+            ).fetchone()
+            now = _now()
+            if current:
+                conn.execute(
+                    """
+                    INSERT INTO sync_history
+                        (license_id, revision, payload_json, created_at, updated_by_device)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (
+                        license_id,
+                        int(current["revision"]),
+                        Jsonb(_as_json(current["payload_json"])),
+                        now,
+                        current.get("updated_by_device") or "",
+                    ),
+                )
+                rev = int(current["revision"]) + 1
+                conn.execute(
+                    """
+                    UPDATE sync_snapshots
+                    SET payload_json = %s, revision = %s, updated_at = %s, updated_by_device = %s
+                    WHERE license_id = %s
+                    """,
+                    (
+                        Jsonb(_as_json(prev["payload_json"])),
+                        rev,
+                        now,
+                        "rollback",
+                        license_id,
+                    ),
+                )
+            conn.execute("DELETE FROM sync_history WHERE id = %s", (prev["id"],))
+            return {
+                "revision": rev if current else int(prev["revision"]),
+                "restored_from": int(prev["revision"]),
             }

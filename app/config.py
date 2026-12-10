@@ -100,7 +100,7 @@ class Settings(BaseSettings):
     app_secret: str = "dev-secret-change-me"
     # Токен для Telegram-бота / админ-API (отдельный процесс)
     admin_api_token: str = "change-me-admin-token"
-    max_devices_per_key: int = 3
+    max_devices_per_key: int = 5
     host: str = "0.0.0.0"
     port: int = 8000
     public_base_url: str = "http://127.0.0.1:8000"
